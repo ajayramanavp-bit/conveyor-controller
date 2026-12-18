@@ -1,0 +1,13 @@
+mach create
+
+machine LoadPlatformDescription @platforms/boards/stm32f4_discovery.repl
+
+sysbus.nvic Frequency 168000000
+
+sysbus LoadELF $ORIGIN/build/zephyr/zephyr.elf
+
+sysbus.usart2 CreateFileBackend $ORIGIN/build/uart.log true
+
+emulation RunFor "16.0"
+
+quit

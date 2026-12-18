@@ -1,0 +1,24 @@
+# Build outputs
+build/
+build_*/
+*.elf
+*.bin
+*.hex
+*.o
+
+# Development backups
+src/main_part*.c
+
+# Generated logs
+*.log
+*.log.*
+
+# Python environments
+.venv/
+__pycache__/
+
+# Editor settings
+.vscode/
+
+# Environment variables
+.env
