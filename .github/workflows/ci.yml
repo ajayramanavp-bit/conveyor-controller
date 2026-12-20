@@ -1,0 +1,42 @@
+name: SortLine
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  simulation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          path: sortline
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Zephyr
+        uses: zephyrproject-rtos/action-zephyr-setup@v1
+        with:
+          app-path: sortline
+          toolchains: arm-zephyr-eabi
+
+      - name: Install Renode
+        run: |
+          curl -fsSL --retry 3 \
+            https://builds.renode.io/renode-1.16.1.linux-portable-dotnet.tar.gz \
+            -o /tmp/renode.tar.gz
+          mkdir -p ~/renode_portable
+          tar -xzf /tmp/renode.tar.gz \
+            -C ~/renode_portable --strip-components=1
+
+      - name: Build firmware and run simulation tests
+        working-directory: sortline
+        run: bash verify.sh

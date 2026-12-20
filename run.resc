@@ -8,6 +8,6 @@ sysbus LoadELF $ORIGIN/build/zephyr/zephyr.elf
 
 sysbus.usart2 CreateFileBackend $ORIGIN/build/uart.log true
 
-emulation RunFor "16.0"
+emulation RunFor "35.0"
 
 quit

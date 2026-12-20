@@ -1,11 +1,30 @@
 #include <zephyr/kernel.h>
+#include <zephyr/drivers/gpio.h>
 #include <zephyr/sys/printk.h>
 #include <errno.h>
+#include <stdbool.h>
 
-#define SIMULATE_JAM 0
-#define SIMULATE_ESTOP 0
+/* GPIO pin assignments */
 
+#define MOTOR_PIN 12
+#define GATE_B_PIN 13
+#define FAULT_PIN 14
+#define GATE_C_PIN 15
 
+static const struct device *const gpio_d =
+    DEVICE_DT_GET(DT_NODELABEL(gpiod));
+
+/* Conveyor states */
+
+enum conveyor_state {
+    IDLE,
+    RUNNING,
+    JAM,
+    ESTOPPED,
+    RECOVERING
+};
+
+/* Package classification */
 
 enum package_type {
     LIGHT,
@@ -14,364 +33,445 @@ enum package_type {
     INVALID_PACKAGE
 };
 
-static enum package_type classify_package(int weight)
-{
-    if (weight <= 0)
-    {
-        return INVALID_PACKAGE;
-    }
-    else if (weight < 500)
-    {
-        return LIGHT;
-    }
-    else if (weight < 1500)
-    {
-        return MEDIUM;
-    }
-    else
-    {
-        return HEAVY;
-    }
-}
-
-enum conveyor_state {
-    IDLE,
-    RUNNING,
-    JAM,
-    RECOVERING,
-    ESTOPPED
-};
-
-static enum conveyor_state state = IDLE;
+/* Controller events */
 
 enum sensor_event {
     PACKAGE_ARRIVED,
     PACKAGE_DELIVERED,
     JAM_DETECTED,
     PATH_CLEARED,
-    RESET_REQUESTED,
     ESTOP_PRESSED,
-    ESTOP_RELEASED
+    ESTOP_RELEASED,
+    RESET_REQUESTED,
+    DEMO_DONE
 };
+
+/* Message structure */
 
 struct sensor_message {
     enum sensor_event event;
+    int id;
     int weight;
 };
 
+/* RTOS message queues */
 
-K_MSGQ_DEFINE(watchdog_queue, sizeof(enum sensor_event), 10, 1);
+K_MSGQ_DEFINE(event_queue,
+              sizeof(struct sensor_message), 10, 4);
 
-K_MSGQ_DEFINE(event_queue, sizeof(struct sensor_message), 10, 1);
+K_MSGQ_DEFINE(watchdog_queue,
+              sizeof(struct sensor_message), 10, 4);
 
-static void send_event(enum sensor_event event, int weight)
+/* Weight classification */
+
+static enum package_type classify_package(int weight)
 {
-    struct sensor_message msg;
+    if (weight <= 0)
+        return INVALID_PACKAGE;
 
-    msg.event = event;
-    msg.weight = weight;
+    if (weight < 500)
+        return LIGHT;
+
+    if (weight < 1500)
+        return MEDIUM;
+
+    return HEAVY;
+}
+
+/* GPIO initialization */
+
+static int init_gpio(void)
+{
+    if (!device_is_ready(gpio_d))
+        return -ENODEV;
+
+    for (int pin = MOTOR_PIN; pin <= GATE_C_PIN; pin++)
+    {
+        int rc = gpio_pin_configure(
+            gpio_d, pin, GPIO_OUTPUT_INACTIVE);
+
+        if (rc < 0)
+            return rc;
+    }
+
+    return 0;
+}
+
+/* Motor, sorting gates and fault indicator */
+
+static int update_gpio(enum conveyor_state state,
+                       enum package_type type)
+{
+    bool motor = state == RUNNING;
+
+    bool gate_b = motor && type == MEDIUM;
+
+    bool gate_c = motor && type == HEAVY;
+
+    bool fault = state != IDLE && state != RUNNING;
+
+    if ((!motor &&
+         gpio_pin_set(gpio_d, MOTOR_PIN, 0) < 0) ||
+
+        gpio_pin_set(gpio_d, GATE_B_PIN, gate_b) < 0 ||
+
+        gpio_pin_set(gpio_d, GATE_C_PIN, gate_c) < 0 ||
+
+        gpio_pin_set(gpio_d, FAULT_PIN, fault) < 0 ||
+
+        (motor &&
+         gpio_pin_set(gpio_d, MOTOR_PIN, 1) < 0))
+    {
+        (void)gpio_pin_set(gpio_d, MOTOR_PIN, 0);
+
+        return -EIO;
+    }
+
+    printk("[GPIO] motor=%d B=%d C=%d fault=%d\n",
+           motor, gate_b, gate_c, fault);
+
+    return 0;
+}
+
+/* Send messages to controller */
+
+static void send_event(enum sensor_event event,
+                       int id, int weight)
+{
+    struct sensor_message msg = {
+        event, id, weight
+    };
 
     k_msgq_put(&event_queue, &msg, K_FOREVER);
 }
 
-void package_arrived(int weight)
+/* Sensor simulation thread */
+
+static void sensor_thread(void *a, void *b, void *c)
 {
-    if (state == IDLE)
+    const int weights[] = {
+        250, 800, 2000, 1700,
+        300, 450, 1200, 3000
+    };
+
+    for (int id = 1; id <= 8; id++)
     {
-        enum package_type type = classify_package(weight);
+        k_msleep(500);
 
-        printk("[SENSOR] Package weight: %d grams\n", weight);
+        send_event(PACKAGE_ARRIVED,
+                   id, weights[id - 1]);
 
-        switch (type)
+        /* Package 4: Simulate conveyor jam */
+
+        if (id == 4)
         {
-            case LIGHT:
-                printk("[CLASSIFICATION] LIGHT\n");
-                printk("[SORTING] Route to Lane A\n");
-                break;
+            k_msleep(6000);
 
-            case MEDIUM:
-                printk("[CLASSIFICATION] MEDIUM\n");
-                printk("[SORTING] Route to Lane B\n");
-                break;
+            send_event(RESET_REQUESTED, id, 0);
 
-            case HEAVY:
-                printk("[CLASSIFICATION] HEAVY\n");
-                printk("[SORTING] Route to Lane C\n");
-                break;
+            k_msleep(500);
 
-            case INVALID_PACKAGE:
-                printk("[ERROR] Invalid package weight\n");
-                return;
+            send_event(PATH_CLEARED, id, 0);
         }
 
-        state = RUNNING;
+        /* Package 5: Simulate emergency stop */
 
-        printk("[MOTOR] Motor ON\n");
-        printk("[STATE] RUNNING\n");
+        else if (id == 5)
+        {
+            k_msleep(1000);
 
-        enum sensor_event event = PACKAGE_ARRIVED;
+            send_event(ESTOP_PRESSED, id, 0);
 
-        k_msgq_put(&watchdog_queue, &event, K_FOREVER);
+            k_msleep(500);
+
+            send_event(RESET_REQUESTED, id, 0);
+
+            k_msleep(4500);
+
+            send_event(ESTOP_RELEASED, id, 0);
+        }
+
+        /* Normal package delivery */
+
+        else
+        {
+            k_msleep(1500);
+
+            send_event(PACKAGE_DELIVERED, id, 0);
+
+            continue;
+        }
+
+        /* Manual reset after fault clearance */
+
+        k_msleep(500);
+
+        send_event(RESET_REQUESTED, id, 0);
     }
+
+    k_msleep(500);
+
+    send_event(DEMO_DONE, 0, 0);
 }
 
-void package_delivered(void)
+/* Watchdog thread */
+
+static void watchdog_thread(void *a, void *b, void *c)
 {
-    if (state == RUNNING)
-    {
-        state = IDLE;
-
-        printk("[SENSOR] Package delivered\n");
-        printk("[MOTOR] Motor OFF\n");
-        printk("[STATE] IDLE\n");
-
-        enum sensor_event event = PACKAGE_DELIVERED;
-
-        k_msgq_put(&watchdog_queue, &event, K_FOREVER);
-    }
-}
-
-
-void sensor_thread(void *a, void *b, void *c)
-{
-    int jam_pending = SIMULATE_JAM;
-    int estop_pending = SIMULATE_ESTOP;
-
-    int weights[] = {250, 800, 2000, 450, 1200, 3000};
-    int index = 0;
+    struct sensor_message msg;
 
     while (1)
     {
-        k_msleep(2000);
+        k_msgq_get(&watchdog_queue,
+                   &msg, K_FOREVER);
 
-        int weight = weights[index];
-
-        printk("[SENSOR] Package arrived: %d grams\n", weight);
-
-        send_event(PACKAGE_ARRIVED, weight);
-
-        index++;
-
-        if (index >= 6)
-        {
-            index = 0;
-        }
-
-        if (estop_pending == 1)
-        {
-            estop_pending = 0;
-
-            k_msleep(1000);
-
-            printk("[TEST] Emergency button pressed\n");
-
-            send_event(ESTOP_PRESSED, 0);
-
-            k_msleep(1000);
-
-            printk("[TEST] Attempting early reset\n");
-
-            send_event(RESET_REQUESTED, 0);
-
-            k_msleep(4000);
-
-            printk("[TEST] Emergency button released\n");
-
-            send_event(ESTOP_RELEASED, 0);
-
-            k_msleep(1000);
-
-            printk("[TEST] Operator requested reset\n");
-
-            send_event(RESET_REQUESTED, 0);
-
+        if (msg.event != PACKAGE_ARRIVED)
             continue;
-        }
 
-        k_msleep(3000);
+        int id = msg.id;
 
-        if (jam_pending == 1)
+        int rc = k_msgq_get(&watchdog_queue,
+                            &msg, K_SECONDS(5));
+
+        if (rc == -EAGAIN)
         {
-            printk("[TEST] Exit sensor signal missing\n");
+            printk("[WATCHDOG] Timeout #%d\n", id);
 
-            jam_pending = 0;
-
-            k_msleep(4000);
-
-            printk("[TEST] Obstruction removed\n");
-
-            send_event(PATH_CLEARED, 0);
-
-            k_msleep(1000);
-
-            printk("[TEST] Operator pressed reset\n");
-
-            send_event(RESET_REQUESTED, 0);
-
-            continue;
+            send_event(JAM_DETECTED, id, 0);
         }
 
-        printk("[SENSOR] Sending delivery event\n");
+        else if (rc == 0 &&
+                 msg.event == ESTOP_PRESSED)
+        {
+            printk("[WATCHDOG] Cancelled #%d\n", id);
+        }
 
-        send_event(PACKAGE_DELIVERED, 0);
+        else if (rc == 0 &&
+                 msg.event == PACKAGE_DELIVERED)
+        {
+            printk("[WATCHDOG] Delivered safely #%d\n",
+                   id);
+        }
     }
 }
 
-K_THREAD_DEFINE(sensor_tid, 1024,
+/* RTOS thread creation */
+
+K_THREAD_DEFINE(sensor_tid, 1536,
                 sensor_thread,
                 NULL, NULL, NULL,
                 5, 0, 0);
 
-void watchdog_thread(void *a, void *b, void *c)
-{
-    enum sensor_event event;
-
-    while (1)
-    {
-        k_msgq_get(&watchdog_queue, &event, K_FOREVER);
-
-        if (event == PACKAGE_ARRIVED)
-        {
-            printk("[WATCHDOG] Monitoring started\n");
-
-            int result = k_msgq_get(&watchdog_queue,&event,K_SECONDS(5) );
-
-            if (result == -EAGAIN)
-            {
-                printk("[WATCHDOG] Delivery timeout\n");
-
-                event = JAM_DETECTED;
-
-                send_event(event, 0);
-            }
-            else if (result == 0 && event == PACKAGE_DELIVERED)
-            {
-                printk("[WATCHDOG] Package delivered safely\n");
-
-
-            }
-            else if (result == 0 && event == ESTOP_PRESSED)
-            {
-                printk("[WATCHDOG] Monitoring cancelled\n");
-            }
-        }
-    }
-}
-
-K_THREAD_DEFINE(watchdog_tid, 1024,
+K_THREAD_DEFINE(watchdog_tid, 1536,
                 watchdog_thread,
                 NULL, NULL, NULL,
                 4, 0, 0);
 
+/* Main controller */
 
 int main(void)
 {
+    enum conveyor_state state = IDLE;
+
+    enum package_type type = INVALID_PACKAGE;
+
+    const char *names[] = {
+        "IDLE",
+        "RUNNING",
+        "JAM",
+        "ESTOPPED",
+        "RECOVERING"
+    };
+
+    const char *classes[] = {
+        "LIGHT",
+        "MEDIUM",
+        "HEAVY"
+    };
+
+    /* Production statistics */
+
+    int bins[3] = {0};
+
+    int active = 0;
+    int jams = 0;
+    int stops = 0;
+    int rejected = 0;
+
+    bool held = false;
+
     struct sensor_message msg;
-    enum sensor_event event;
-    int stop_held = 0;
+
+    /* Initialize GPIO */
+
+    if (init_gpio() < 0)
+    {
+        printk("[ERROR] GPIO initialization failed\n");
+
+        return 1;
+    }
 
     printk("SortLine RTOS Controller Started\n");
     printk("[STATE] IDLE\n");
 
     while (1)
     {
-        if (k_msgq_get(&event_queue, &msg, K_FOREVER) == 0)
+        k_msgq_get(&event_queue, &msg, K_FOREVER);
+
+        bool notify_watchdog = false;
+
+        switch (msg.event)
         {
-            event = msg.event;
+            case PACKAGE_ARRIVED:
 
-            switch (event)
-            {
-                case PACKAGE_ARRIVED:
-                    package_arrived(msg.weight);
-                    break;
+                if (state != IDLE || held)
+                    continue;
 
-                case PACKAGE_DELIVERED:
-                    package_delivered();
-                    break;
+                type = classify_package(msg.weight);
 
-                case JAM_DETECTED:
+                if (type == INVALID_PACKAGE)
+                {
+                    printk("[ERROR] Invalid weight\n");
 
-                     if (state == RUNNING)
-                         {
-                            state = JAM;
+                    continue;
+                }
 
-                            printk("[FAULT] JAM DETECTED\n");
-                            printk("[MOTOR] Motor OFF\n");
-                            printk("[STATE] JAM\n");
-                        }
+                active = msg.id;
 
-                            break; 
-                case PATH_CLEARED:
+                state = RUNNING;
 
-                     if (state == JAM)
-                         {
-                            state = RECOVERING;
+                notify_watchdog = true;
 
-                            printk("[RECOVERY] Obstruction cleared\n");
-                            printk("[STATE] RECOVERING\n");
-                            printk("[RECOVERY] Waiting for reset\n");
-                        }
+                printk("[SORT] #%d %d g %s -> Lane %c\n",
+                       active,
+                       msg.weight,
+                       classes[type],
+                       'A' + type);
 
-                    break;
+                break;
 
-                case RESET_REQUESTED:
+            case PACKAGE_DELIVERED:
 
-                     if (stop_held == 1)
-                        {
-                            printk("[WARNING] Reset rejected\n");
-                            printk("[WARNING] Emergency button still pressed\n");
-                        }
-                    else if (state == RECOVERING)
-                        {
-                            state = IDLE;
+                if (state != RUNNING ||
+                    msg.id != active)
+                    continue;
 
-                            printk("[RECOVERY] Reset successful\n");
-                            printk("[STATE] IDLE\n");
-                        }
+                bins[type]++;
 
-                    break;
+                state = IDLE;
 
-                case ESTOP_PRESSED:
+                notify_watchdog = true;
 
-                    stop_held = 1;
+                break;
 
-                    printk("[EMERGENCY] Emergency stop activated\n");
-                    printk("[MOTOR] Motor OFF\n");
+            case JAM_DETECTED:
 
-                    if (state == RUNNING)
-                    {
-                        k_msgq_put(&watchdog_queue, &event, K_FOREVER);
-                    }
+                if (state != RUNNING ||
+                    msg.id != active)
+                    continue;
 
-                    if (state != JAM)
-                    {
-                        state = ESTOPPED;
-                        printk("[STATE] ESTOPPED\n");
-                    }
+                jams++;
 
-                    break;
+                state = JAM;
 
-                case ESTOP_RELEASED:
+                break;
 
-                    stop_held = 0;
+            case PATH_CLEARED:
 
-                    printk("[EMERGENCY] Button released\n");
+                if (state != JAM)
+                    continue;
 
-                    if (state == ESTOPPED)
-                    {
-                        state = RECOVERING;
+                state = held ? ESTOPPED : RECOVERING;
 
-                        printk("[STATE] RECOVERING\n");
-                        printk("[RECOVERY] Waiting for manual reset\n");
-                    }
+                break;
 
-                    break;              
+            case ESTOP_PRESSED:
 
-                default:
-                    break;
-            }
+                if (held)
+                    continue;
+
+                held = true;
+
+                stops++;
+
+                notify_watchdog = state == RUNNING;
+
+                if (state != JAM)
+                    state = ESTOPPED;
+
+                break;
+
+            case ESTOP_RELEASED:
+
+                held = false;
+
+                if (state == ESTOPPED)
+                    state = RECOVERING;
+
+                break;
+
+            case RESET_REQUESTED:
+
+                if (held || state != RECOVERING)
+                {
+                    rejected++;
+
+                    printk("[WARNING] Reset rejected\n");
+
+                    continue;
+                }
+
+                state = IDLE;
+
+                printk("[RECOVERY] Reset successful\n");
+
+                break;
+
+            case DEMO_DONE:
+
+                printk("[STATS] A=%d B=%d C=%d jams=%d stops=%d\n",
+                       bins[0],
+                       bins[1],
+                       bins[2],
+                       jams,
+                       stops);
+
+                if (bins[0] == 2 &&
+                    bins[1] == 2 &&
+                    bins[2] == 2 &&
+                    jams == 1 &&
+                    stops == 1 &&
+                    rejected == 2 &&
+                    state == IDLE &&
+                    !held)
+                {
+                    printk("[TEST] PASS\n");
+
+                    return 0;
+                }
+
+                printk("[TEST] FAIL\n");
+
+                return 1;
         }
-    }
 
-    return 0;
+        /* Apply GPIO outputs */
+
+        if (update_gpio(state, type) < 0)
+        {
+            printk("[ERROR] GPIO write failed\n");
+
+            return 1;
+        }
+
+        /* Notify watchdog */
+
+        if (notify_watchdog)
+        {
+            k_msgq_put(&watchdog_queue,
+                       &msg, K_FOREVER);
+        }
+
+        printk("[STATE] %s\n", names[state]);
+    }
 }
