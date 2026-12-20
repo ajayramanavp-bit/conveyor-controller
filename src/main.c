@@ -3,7 +3,36 @@
 #include <errno.h>
 
 #define SIMULATE_JAM 0
-#define SIMULATE_ESTOP 1
+#define SIMULATE_ESTOP 0
+
+
+
+enum package_type {
+    LIGHT,
+    MEDIUM,
+    HEAVY,
+    INVALID_PACKAGE
+};
+
+static enum package_type classify_package(int weight)
+{
+    if (weight <= 0)
+    {
+        return INVALID_PACKAGE;
+    }
+    else if (weight < 500)
+    {
+        return LIGHT;
+    }
+    else if (weight < 1500)
+    {
+        return MEDIUM;
+    }
+    else
+    {
+        return HEAVY;
+    }
+}
 
 enum conveyor_state {
     IDLE,
@@ -25,17 +54,58 @@ enum sensor_event {
     ESTOP_RELEASED
 };
 
+struct sensor_message {
+    enum sensor_event event;
+    int weight;
+};
+
 
 K_MSGQ_DEFINE(watchdog_queue, sizeof(enum sensor_event), 10, 1);
-K_MSGQ_DEFINE(event_queue, sizeof(enum sensor_event), 10, 1);
 
-void package_arrived(void)
+K_MSGQ_DEFINE(event_queue, sizeof(struct sensor_message), 10, 1);
+
+static void send_event(enum sensor_event event, int weight)
+{
+    struct sensor_message msg;
+
+    msg.event = event;
+    msg.weight = weight;
+
+    k_msgq_put(&event_queue, &msg, K_FOREVER);
+}
+
+void package_arrived(int weight)
 {
     if (state == IDLE)
     {
+        enum package_type type = classify_package(weight);
+
+        printk("[SENSOR] Package weight: %d grams\n", weight);
+
+        switch (type)
+        {
+            case LIGHT:
+                printk("[CLASSIFICATION] LIGHT\n");
+                printk("[SORTING] Route to Lane A\n");
+                break;
+
+            case MEDIUM:
+                printk("[CLASSIFICATION] MEDIUM\n");
+                printk("[SORTING] Route to Lane B\n");
+                break;
+
+            case HEAVY:
+                printk("[CLASSIFICATION] HEAVY\n");
+                printk("[SORTING] Route to Lane C\n");
+                break;
+
+            case INVALID_PACKAGE:
+                printk("[ERROR] Invalid package weight\n");
+                return;
+        }
+
         state = RUNNING;
 
-        printk("[SENSOR] Package detected\n");
         printk("[MOTOR] Motor ON\n");
         printk("[STATE] RUNNING\n");
 
@@ -64,56 +134,59 @@ void package_delivered(void)
 
 void sensor_thread(void *a, void *b, void *c)
 {
-    enum sensor_event event;
-
     int jam_pending = SIMULATE_JAM;
-
     int estop_pending = SIMULATE_ESTOP;
+
+    int weights[] = {250, 800, 2000, 450, 1200, 3000};
+    int index = 0;
 
     while (1)
     {
         k_msleep(2000);
 
-        event = PACKAGE_ARRIVED;
+        int weight = weights[index];
 
-        printk("[SENSOR] Sending arrival event\n");
+        printk("[SENSOR] Package arrived: %d grams\n", weight);
 
-        k_msgq_put(&event_queue, &event, K_FOREVER);
+        send_event(PACKAGE_ARRIVED, weight);
+
+        index++;
+
+        if (index >= 6)
+        {
+            index = 0;
+        }
 
         if (estop_pending == 1)
-            {
-                estop_pending = 0;
+        {
+            estop_pending = 0;
 
-                k_msleep(1000);
+            k_msleep(1000);
 
-                printk("[TEST] Emergency button pressed\n");
+            printk("[TEST] Emergency button pressed\n");
 
-                event = ESTOP_PRESSED;
-                k_msgq_put(&event_queue, &event, K_FOREVER);
+            send_event(ESTOP_PRESSED, 0);
 
-                k_msleep(1000);
+            k_msleep(1000);
 
-                printk("[TEST] Attempting early reset\n");
+            printk("[TEST] Attempting early reset\n");
 
-                event = RESET_REQUESTED;
-                k_msgq_put(&event_queue, &event, K_FOREVER);
+            send_event(RESET_REQUESTED, 0);
 
-                k_msleep(4000);
+            k_msleep(4000);
 
-                printk("[TEST] Emergency button released\n");
+            printk("[TEST] Emergency button released\n");
 
-                event = ESTOP_RELEASED;
-                k_msgq_put(&event_queue, &event, K_FOREVER);
+            send_event(ESTOP_RELEASED, 0);
 
-                k_msleep(1000);
+            k_msleep(1000);
 
-                printk("[TEST] Operator requested reset\n");
+            printk("[TEST] Operator requested reset\n");
 
-                event = RESET_REQUESTED;
-                k_msgq_put(&event_queue, &event, K_FOREVER);
+            send_event(RESET_REQUESTED, 0);
 
-                continue;
-            }
+            continue;
+        }
 
         k_msleep(3000);
 
@@ -125,28 +198,22 @@ void sensor_thread(void *a, void *b, void *c)
 
             k_msleep(4000);
 
-            event = PATH_CLEARED;
-
             printk("[TEST] Obstruction removed\n");
 
-            k_msgq_put(&event_queue, &event, K_FOREVER);
+            send_event(PATH_CLEARED, 0);
 
             k_msleep(1000);
 
-            event = RESET_REQUESTED;
-
             printk("[TEST] Operator pressed reset\n");
 
-            k_msgq_put(&event_queue, &event, K_FOREVER);
+            send_event(RESET_REQUESTED, 0);
 
             continue;
         }
 
-        event = PACKAGE_DELIVERED;
-
         printk("[SENSOR] Sending delivery event\n");
 
-        k_msgq_put(&event_queue, &event, K_FOREVER);
+        send_event(PACKAGE_DELIVERED, 0);
     }
 }
 
@@ -175,7 +242,7 @@ void watchdog_thread(void *a, void *b, void *c)
 
                 event = JAM_DETECTED;
 
-                k_msgq_put(&event_queue, &event, K_FOREVER);
+                send_event(event, 0);
             }
             else if (result == 0 && event == PACKAGE_DELIVERED)
             {
@@ -199,6 +266,7 @@ K_THREAD_DEFINE(watchdog_tid, 1024,
 
 int main(void)
 {
+    struct sensor_message msg;
     enum sensor_event event;
     int stop_held = 0;
 
@@ -207,12 +275,14 @@ int main(void)
 
     while (1)
     {
-        if (k_msgq_get(&event_queue, &event, K_FOREVER) == 0)
+        if (k_msgq_get(&event_queue, &msg, K_FOREVER) == 0)
         {
+            event = msg.event;
+
             switch (event)
             {
                 case PACKAGE_ARRIVED:
-                    package_arrived();
+                    package_arrived(msg.weight);
                     break;
 
                 case PACKAGE_DELIVERED:
