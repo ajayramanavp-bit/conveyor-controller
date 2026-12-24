@@ -128,6 +128,4 @@ This project uses simulated sensor inputs and emulated GPIO.
 Physical hardware validation and industrial safety certification
 are outside the scope of this implementation.
 
-## Author
 
-Ajay Ramana V P
